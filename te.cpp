@@ -1,3 +1,7 @@
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _GNU_SOURCE
+
 #include <iostream>
 #include <stdio.h>
 #include <unistd.h>
@@ -6,6 +10,7 @@
 #include <format>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
 #include <string.h>
 
 #define TE_VERSION "v0.0.1"
@@ -16,7 +21,15 @@ enum editorKey {
   ARROW_LEFT = 1000,
   ARROW_RIGHT = 1001,
   ARROW_UP = 1002,
-  ARROW_DOWN = 1003
+  ARROW_DOWN = 1003,
+  PAGE_UP = 1004,
+  PAGE_DOWN = 1005,
+  DEL_KEY = 1006,
+};
+
+struct erow {
+	int size;
+	char *chars;
 };
 
 struct editorConfig {
@@ -24,6 +37,8 @@ struct editorConfig {
 	struct termios orig_termios;
 	int screencols;
 	int screenrows;
+	int numrows;
+	erow *row;
 };
 
 struct editorConfig E;
@@ -50,13 +65,14 @@ void abFree(struct abuf *ab) {
 }
 
 void die(const char *s) {
-	write(STDOUT_FILENO, "\x1b[2J", 4);
-  	write(STDOUT_FILENO, "\x1b[H", 3);
 	perror(s);
 	exit(1);
 }
 
-void disableRawMode() { 
+void disableRawMode() {
+	write(STDOUT_FILENO, "\x1b[2J", 4);
+	write(STDOUT_FILENO, "\x1b[H", 3);
+
 	if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios) == -1)
 	die("tcsetattr");
 }
@@ -79,17 +95,26 @@ void enableRawMode() {
 void editorMoveCursor(int key) {
 	switch(key) {
 		case ARROW_LEFT:
-			E.cx--;
-			break;
+			if (E.cx != 0) {
+				E.cx--;
+				break;
+			}
 		case ARROW_RIGHT:
-			E.cx++;
-			break;
+			if (E.cx != E.screencols - 1) {
+				E.cx++;
+				break;
+			}
 		case ARROW_UP:
-			E.cy--;
-			break;
+			if (E.cx != 0) {
+				E.cy--;
+				break;
+			}	
 		case ARROW_DOWN:
-			E.cy++;
-			break;
+			if (E.cx != E.screenrows - 1) {
+				E.cy++;
+				break;
+			}	
+		
 	} 
 }
 
@@ -105,12 +130,23 @@ int editorReadKey() {
     if (read(STDIN_FILENO, &seq[0], 1) != 1) return '\x1b';
     if (read(STDIN_FILENO, &seq[1], 1) != 1) return '\x1b';
     if (seq[0] == '[') {
-    	switch (seq[1]) {
-			case 'A': return ARROW_UP;
-        	case 'B': return ARROW_DOWN;
-        	case 'C': return ARROW_RIGHT;
-        	case 'D': return ARROW_LEFT;
+		if (seq[1] >= '0' && seq[1] <= '9') {
+			if (read(STDIN_FILENO, &seq[2], 1) != 1) return '\x1b';
+			if (seq[2] == '~') {
+				switch (seq[1]) {
+					case '3': return DEL_KEY;
+					case '5': return PAGE_UP;
+					case '6': return PAGE_DOWN;
+				} 
+			}
+		} else {
+			switch (seq[1]) {
+				case 'A': return ARROW_UP;
+				case 'B': return ARROW_DOWN;
+				case 'C': return ARROW_RIGHT;
+				case 'D': return ARROW_LEFT;
       }
+		} 
     }
     return '\x1b';
   } else {
@@ -127,6 +163,16 @@ void editorProcessKeypress() {
 			write(STDOUT_FILENO, "\x1b[2J", 4);
 			break;
 
+		case PAGE_UP:
+		case PAGE_DOWN:
+			{
+				int times = E.screenrows;
+				while (times--) editorMoveCursor(c == PAGE_UP ? ARROW_UP: ARROW_DOWN);
+			} break;	
+
+		case DEL_KEY:
+			
+
 		case ARROW_UP:
     	case ARROW_DOWN:
     	case ARROW_LEFT:
@@ -140,7 +186,8 @@ void editorProcessKeypress() {
 void editorDrawRows(struct abuf *ab) {
   int y;
   for (y = 0; y < E.screenrows; y++) {
-	if (y == E.screenrows / 3) {
+	if (y >= E.numrows) {
+		if (y == E.screenrows / 3) {
 		char welcome[30];
 		int welcomelen = std::snprintf(welcome, sizeof(welcome),
 		"TE Editor -- version %s", TE_VERSION);
@@ -155,6 +202,11 @@ void editorDrawRows(struct abuf *ab) {
 	if (y < E.screenrows - 1) {
       abAppend(ab, "\r\n", 2);
     }
+	} else {
+		int len = E.row[y].size;
+		if (len > E.screencols) len = E.screencols;
+		abAppend(ab, E.row[y].chars, len);
+	}
   }
 }
 
@@ -174,6 +226,35 @@ void editorRefreshScreen() {
 	write(STDOUT_FILENO, ab.b, ab.len);
 	abFree(&ab);
 
+}
+
+void editorAppendRow(char *s, size_t len) {
+	E.row = static_cast<erow*>(realloc(E.row, sizeof(erow) * (E.numrows + 1)));
+	int at = E.numrows;
+	E.row[at].size = len;
+	E.row[at].chars = static_cast<char*>(malloc(len + 1));
+	memcpy(E.row[at].chars, s, len);
+	E.row[at].chars[len] = '\0';
+	E.numrows++;
+}
+
+void editorOpen(char *filename){
+	FILE *fp = fopen(filename, "r");
+	if (!fp) die("openfile");
+	
+	char *line = NULL;
+	size_t linecap = 0;
+	ssize_t linelen;
+
+	while ((linelen = getline(&line, &linecap, fp)) != -1) {
+		while (linelen > 0 && (line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) linelen--;
+		
+		editorAppendRow(line, linelen);
+	}
+	free(line);
+	fclose(fp);
+
+	
 }
 
 int getCursorPosition(int *rows, int *cols) {
@@ -211,20 +292,26 @@ int getWindowSize(int *rows, int *cols) {
 	}
 }
 
+
+
 void initEditor() {
 	E.cx = 0;
 	E.cy = 0;	
+	E.numrows = 0;
+	E.row = NULL;
 
 	if (getWindowSize(&E.screenrows, &E.screencols) == -1) die("getWindowSize");
 }
 
 
-int main(){
+int main(int argc, char *argv[]){
 	
 	enableRawMode();
 	initEditor();
-	std::cout << "debug\n";
-	
+	if (argc >= 2) {
+		editorOpen(argv[1]);
+	}
+
 	while(1) {
 		editorRefreshScreen();
 		editorProcessKeypress();
